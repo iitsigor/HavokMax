@@ -134,6 +134,18 @@ void RemoveAllAnimation(INode* node)
 		scaleCtrl->DeleteKeys(TRACK_DOALL);
 }
 
+// Substitute for GetINodeByName()
+static INode *FindNodeCaseSensitive(INode *parent, const TSTRING &name) {
+	for (int i = 0; i < parent->NumberOfChildren(); i++) {
+		INode *child = parent->GetChildNode(i);
+		if (TSTRING(child->GetName()) == name)
+			return child;
+		if (INode *found = FindNodeCaseSensitive(child, name))
+			return found;
+	}
+	return nullptr;
+}
+
 void HavokImport::LoadSkeleton(const hkaSkeleton *skel) {
   std::vector<INode *> nodes;
   int currentBone = 0;
@@ -158,7 +170,7 @@ void HavokImport::LoadSkeleton(const hkaSkeleton *skel) {
 
   for (auto b : *skel->Bones()) {
     TSTRING boneName = ToTSTRING(b->Name());
-    INode *node = GetCOREInterface()->GetINodeByName(boneName.c_str());
+    INode *node = FindNodeCaseSensitive(GetCOREInterface()->GetRootNode(), boneName);
 
     if (!node) {
       Object *obj = static_cast<Object *>(
@@ -444,7 +456,7 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			if (ani->GetNumAnnotations()) {
 				hkaAnnotationTrackPtr annot = ani->GetAnnotation(curBone);
 				boneName = ToTSTRING(annot.get()->GetName());
-				node = GetCOREInterface()->GetINodeByName(boneName.c_str());
+				node = FindNodeCaseSensitive(GetCOREInterface()->GetRootNode(), boneName);
 			}
 
 			if (!node && bind) {
@@ -484,7 +496,7 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			hkaAnnotationTrackPtr annot = ani->GetAnnotation(curBone);
 			bneNameRaw = annot.get()->GetName();
 			TSTRING boneName = ToTSTRING(bneNameRaw);
-			node = GetCOREInterface()->GetINodeByName(boneName.c_str());
+			node = FindNodeCaseSensitive(GetCOREInterface()->GetRootNode(), boneName);
 		}
 
 		if (!node) {
