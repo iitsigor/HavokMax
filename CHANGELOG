@@ -1,15 +1,23 @@
+v1.17 (Unofficial)
+- Fixed scale importing and inheritance.
+- Imported skeletons now have scale present (Disable Scale omits this).
+- Added a new controller - QsController. This controller changes how scale is inherited.
+- Changed coordinate override functionality. The new method behaves more similarly to the official toolset.
+- Removed "Fromsoft Import" (Back:Top Right:Right now serves the equivalent role).
+- Changes to the additive animation importing algorithm.
+- Fixed additive animation importing on rigs with coordinate override.
 v1.16 (Unofficial)
-- Added support for uncompressed spline compression
-- Added support for 2023-2026 versions of max
+- Added support for uncompressed spline compression.
+- Added support for 2023-2026 versions of max.
 v1.15 (Unofficial)
-- Fixed a minor error in spline compression
-- (Hopefully) removed key placement errors
+- Fixed a minor error in spline compression.
+- (Hopefully) removed key placement errors.
 v1.14.2 (Unofficial)
-- Added an import for root motion
+- Added an import for root motion.
 v1.14.1 (Unofficial)
-- Fixed final frame errors on animations
+- Fixed final frame errors on animations.
 v1.14 (Unofficial)
-- Added support for hk2018 and hk2019
+- Added support for hk2018 and hk2019.
 - Added Type Compendium loading. By default the input file's directory gets seached.
 - Added "Fromsoft Import". Coords setup is incompatible with this option enabled.
 v1.13

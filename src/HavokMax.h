@@ -32,11 +32,13 @@
 #include <commdlg.h>
 #include <direct.h>
 #include <impexp.h>
+#include <decomp.h>
 #undef min
 #undef max
 #include "datas/flags.hpp"
 #include <set>
 #include <vector>
+#define QsController_CLASS_ID	Class_ID(0x58b99954, 0x893d6d76)
 
 static constexpr int HAVOKMAX_VERSIONINT =
     HavokMax_VERSION_MAJOR * 100 + HavokMax_VERSION_MINOR;

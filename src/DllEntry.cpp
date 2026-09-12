@@ -28,7 +28,7 @@
 #else
 #include <maxscript/maxscript.h>
 #endif
-
+extern ClassDesc2 *GetQsControllerDesc();
 extern ClassDesc2 *GetHavokImportDesc();
 extern ClassDesc2 *GetHavokExportDesc();
 
@@ -71,7 +71,7 @@ __declspec(dllexport) const TCHAR *LibDescription() {
 
 // This function returns the number of plug-in classes this DLL
 // TODO: Must change this number when adding a new class
-__declspec(dllexport) int LibNumberClasses() { return 2; }
+__declspec(dllexport) int LibNumberClasses() { return 3; }
 
 // This function returns the number of plug-in classes this DLL
 __declspec(dllexport) ClassDesc *LibClassDesc(int i) {
@@ -80,6 +80,8 @@ __declspec(dllexport) ClassDesc *LibClassDesc(int i) {
     return GetHavokImportDesc();
   case 1:
     return GetHavokExportDesc();
+  case 2:
+	return GetQsControllerDesc();
   default:
     return 0;
   }

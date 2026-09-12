@@ -12,6 +12,7 @@ build_target(
 	TYPE SHARED
 	SOURCES
 		src/HavokExport.cpp
+		src/QsController.cpp
 		src/HavokImport.cpp
 		src/HavokMax.cpp
 		src/DllEntry.cpp

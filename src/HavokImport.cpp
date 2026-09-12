@@ -19,29 +19,13 @@
 #include "datas/except.hpp"
 #include "datas/master_printer.hpp"
 #include "havok_api.hpp"
+#include <sstream>
+#include <stack>
 
 #include "HavokMax.h"
 
 #define HavokImport_CLASS_ID Class_ID(0xad115395, 0x924c02c0)
 static const TCHAR _className[] = _T("HavokImport");
-
-static const Matrix3 PermutationTMat(Point3(1, 0, 0), Point3(0, 0, 1), Point3(0, 1, 0), Point3(0, 0, 0));
-static const Matrix3 RootTMat(Point3(1, 0, 0), Point3(0, 1, 0), Point3(0, 0, 1), Point3(0, 0, 0));
-
-class NodeData {
-public:
-	INode *hkBone;
-	std::vector<Matrix3> TMat;
-
-	void TransformData(Matrix3 transform);
-};
-
-void NodeData::TransformData(Matrix3 transform) {
-	auto result = PermutationTMat * transform;
-	result = result * PermutationTMat;
-
-	TMat.push_back(result);
-}
 
 class HavokImport : public SceneImport, HavokMaxV2 {
 public:
@@ -135,21 +119,28 @@ void RemoveAllAnimation(INode* node)
 }
 
 // Substitute for GetINodeByName()
-static INode *FindNodeCaseSensitive(INode *parent, const TSTRING &name) {
-	for (int i = 0; i < parent->NumberOfChildren(); i++) {
-		INode *child = parent->GetChildNode(i);
-		if (TSTRING(child->GetName()) == name)
-			return child;
-		if (INode *found = FindNodeCaseSensitive(child, name))
-			return found;
+static INode* FindNodeCaseSensitive(const TSTRING& name) {
+	std::stack<INode*> stack;
+	stack.push(GetCOREInterface()->GetRootNode());
+
+	while (!stack.empty()) {
+		INode* node = stack.top();
+		stack.pop();
+
+		for (int i = 0; i < node->NumberOfChildren(); i++) {
+			INode* child = node->GetChildNode(i);
+			if (TSTRING(child->GetName()) == name)
+				return child;
+			stack.push(child);
+		}
 	}
+
 	return nullptr;
 }
 
 void HavokImport::LoadSkeleton(const hkaSkeleton *skel) {
   std::vector<INode *> nodes;
   int currentBone = 0;
-  std::vector<NodeData> skelTMat;
 
   INode *RMNode = GetCOREInterface()->GetINodeByName(rootName);
 
@@ -165,12 +156,12 @@ void HavokImport::LoadSkeleton(const hkaSkeleton *skel) {
 
 	  RemoveAllAnimation(RMNode);
 
-	  RMNode->SetNodeTM(0, const_cast<Matrix3&>(RootTMat));
+	  RMNode->SetNodeTM(0, idTM);
   }
 
   for (auto b : *skel->Bones()) {
     TSTRING boneName = ToTSTRING(b->Name());
-    INode *node = FindNodeCaseSensitive(GetCOREInterface()->GetRootNode(), boneName);
+    INode *node = FindNodeCaseSensitive(boneName);
 
     if (!node) {
       Object *obj = static_cast<Object *>(
@@ -188,17 +179,37 @@ void HavokImport::LoadSkeleton(const hkaSkeleton *skel) {
     nodeTM.SetTrans(
         reinterpret_cast<const Point3 &>(bneTM.translation * objectScale));
 
+	if (!checked[Checked::CH_DISABLE_SCALE])
+		nodeTM.Scale(
+			reinterpret_cast<const Point3 &>(bneTM.scale));
+
+	nodeTM = corMat * nodeTM * corMat;
+
     const auto parentNode = b->Parent();
     if (parentNode) {
       const auto bIndex = parentNode->Index();
       nodes[bIndex]->AttachChild(node);
-      nodeTM *= nodes[bIndex]->GetNodeTM(0);
-	}
-	else {
-		// For personal sanity reasons
-		if (!checked[Checked::CH_FROMSOFT]) {
-			nodeTM *= corMat;
-		}
+	  Matrix3 parentTM = nodes[bIndex]->GetNodeTM(0);
+
+	  Point3 parentScale(
+		  Length(parentTM.GetRow(0)),
+		  Length(parentTM.GetRow(1)),
+		  Length(parentTM.GetRow(2))
+	  );
+
+	  Matrix3 parentRotTM = parentTM;
+	  parentRotTM.SetRow(0, Normalize(parentTM.GetRow(0)));
+	  parentRotTM.SetRow(1, Normalize(parentTM.GetRow(1)));
+	  parentRotTM.SetRow(2, Normalize(parentTM.GetRow(2)));
+	  parentRotTM.SetRow(3, Point3(0, 0, 0));
+
+	  Point3 parentTrans = parentTM.GetTrans();
+	  parentRotTM.SetTrans(parentTrans);
+
+	  nodeTM *= parentRotTM;
+
+	  Matrix3 parentScaleTM = ScaleMatrix(parentScale);
+	  nodeTM = parentScaleTM * nodeTM;
 	}
 
     node->SetNodeTM(0, nodeTM);
@@ -208,21 +219,7 @@ void HavokImport::LoadSkeleton(const hkaSkeleton *skel) {
     node->SetUserPropString(skelNameHint, ToTSTRING(skel->Name()).data());
     node->SetUserPropString(boneNameHint, ToTSTRING(currentBone).c_str());
 
-	if (checked[Checked::CH_FROMSOFT]) {
-		NodeData boneTMat;
-		boneTMat.hkBone = node;
-		boneTMat.TransformData(node->GetNodeTM(0));
-
-		skelTMat.push_back(boneTMat);
-	}
-
     currentBone++;
-  }
-
-  if (checked[Checked::CH_FROMSOFT]) {
-	  for (int i = 0; i < skelTMat.size(); i++) {
-		  skelTMat[i].hkBone->SetNodeTM(0, skelTMat[i].TMat[0]);
-	  }
   }
 }
 
@@ -297,18 +294,9 @@ void HavokImport::LoadRootMotion(const hkaAnimatedReferenceFrame *ani,
                  return false;
                });
 
-  INode *RMNode = GetCOREInterface()->GetINodeByName(rootName);
 
   if (checked[Checked::CH_ADD_ROOTMOTION]) {
-	  if (!RMNode) {
-		  Object *obj = static_cast<Object *>(
-			  CreateInstance(HELPER_CLASS_ID, Class_ID(DUMMY_CLASS_ID, 0)));
-		  RMNode = GetCOREInterface()->CreateObjectNode(obj);
-		  RMNode->ShowBone(2);
-		  RMNode->SetWireColor(0xff80);
-		  RMNode->SetName(rootName);
-	  }
-
+	  INode *RMNode = GetCOREInterface()->GetINodeByName(rootName);
 	  std::vector<Matrix3> cMats;
 	  cMats.reserve(times.size());
 
@@ -329,18 +317,8 @@ void HavokImport::LoadRootMotion(const hkaAnimatedReferenceFrame *ani,
 		  auto cTrans = reinterpret_cast<Point3 &>(trans.translation * objectScale);
 		  cMat.SetRotate(cRotation);
 		  cMat.SetTrans(cTrans);
-
-		  if (checked[Checked::CH_FROMSOFT]) {
-			  cMat = PermutationTMat * cMat;
-			  cMat = cMat * PermutationTMat;
-
-			  SetXFormPacket packet(cMat * RootTMat);
-			  cnt->SetValue(SecToTicks(t), &packet);
-		  }
-		  else {
-			  SetXFormPacket packet(cMat * corMat);
-			  cnt->SetValue(SecToTicks(t), &packet);
-		  }
+		  SetXFormPacket packet(corMat * cMat * corMat);
+		  cnt->SetValue(SecToTicks(t), &packet);
 	  }
 
 	  AnimateOff();
@@ -368,21 +346,10 @@ void HavokImport::LoadRootMotion(const hkaAnimatedReferenceFrame *ani,
       cMat.SetRotate(cRotation);
       cMat.SetTrans(cTrans);
 
-	  if (checked[Checked::CH_FROMSOFT]) {
-		  cMat = PermutationTMat * cMat;
-		  cMat = cMat * PermutationTMat;
+	  auto trueTM = cMats[cTime++] * Inverse(corMat);
 
-		  auto trueTM = cMats[cTime++] * Inverse(RootTMat);
-
-		  SetXFormPacket packet(trueTM * cMat * RootTMat);
-		  cnt->SetValue(SecToTicks(t), &packet);
-	  }
-	  else {
-		  auto trueTM = cMats[cTime++] * Inverse(corMat);
-
-		  SetXFormPacket packet(trueTM * cMat * corMat);
-		  cnt->SetValue(SecToTicks(t), &packet);
-	  }
+	  SetXFormPacket packet(trueTM * cMat * corMat);
+	  cnt->SetValue(SecToTicks(t), &packet);
     }
 
     AnimateOff();
@@ -411,7 +378,7 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 
 		RemoveAllAnimation(RMNode);
 
-		RMNode->SetNodeTM(0, const_cast<Matrix3&>(RootTMat));
+		RMNode->SetNodeTM(0, idTM);
 	}
 
 	iBoneScanner.RescanBones();
@@ -456,7 +423,7 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			if (ani->GetNumAnnotations()) {
 				hkaAnnotationTrackPtr annot = ani->GetAnnotation(curBone);
 				boneName = ToTSTRING(annot.get()->GetName());
-				node = FindNodeCaseSensitive(GetCOREInterface()->GetRootNode(), boneName);
+				node = FindNodeCaseSensitive(boneName);
 			}
 
 			if (!node && bind) {
@@ -480,12 +447,6 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 		}
 	}
 
-	// Initialize NodeData vector for FromSoft mode
-	std::vector<NodeData> aniTMats;
-	if (checked[Checked::CH_FROMSOFT]) {
-		aniTMats.resize(numBones);
-	}
-
 	const auto tracks = ani->Tracks();
 
 	for (int curBone = 0; curBone < numBones; curBone++) {
@@ -496,7 +457,7 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			hkaAnnotationTrackPtr annot = ani->GetAnnotation(curBone);
 			bneNameRaw = annot.get()->GetName();
 			TSTRING boneName = ToTSTRING(bneNameRaw);
-			node = FindNodeCaseSensitive(GetCOREInterface()->GetRootNode(), boneName);
+			node = FindNodeCaseSensitive(boneName);
 		}
 
 		if (!node) {
@@ -524,12 +485,15 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			continue;
 		}
 
-		// Store node reference for FromSoft mode
-		if (checked[Checked::CH_FROMSOFT]) {
-			aniTMats[curBone].hkBone = node;
-		}
-
 		Control *cnt = node->GetTMController();
+
+		if (cnt->ClassID() != QsController_CLASS_ID && !checked[Checked::CH_DISABLE_SCALE]) {
+			Control* QsController = static_cast<Control*>(
+				CreateInstance(CTRL_MATRIX3_CLASS_ID, QsController_CLASS_ID)
+			);
+			node->SetTMController(QsController);
+			cnt = node->GetTMController(); // update the pointer
+		}
 
 		if (cnt->GetPositionController()->ClassID() !=
 			Class_ID(LININTERP_POSITION_CLASS_ID, 0)) {
@@ -561,52 +525,52 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			Matrix3 cMat;
 			Quat &cRotation = reinterpret_cast<Quat &>(trans.rotation.QConjugate());
 			auto cTrans = reinterpret_cast<Point3 &>(trans.translation * objectScale);
+			auto cScale = reinterpret_cast<Point3 &>(trans.scale);
 
-			if (blendType == BlendHint::ADDITIVE_DEPRECATED) {
-				cMat.SetRotate(Quat(addTMs[curBone]) + cRotation);
-				cMat.SetTrans(cTrans + addTMs[curBone].GetTrans());
-			}
-			else if (blendType == BlendHint::ADDITIVE) {
-				cMat.SetRotate(cRotation + Quat(addTMs[curBone]));
-				cMat.SetTrans(cTrans + addTMs[curBone].GetTrans());
+			if (blendType == BlendHint::ADDITIVE_DEPRECATED // not actually deprecated
+				|| blendType == BlendHint::ADDITIVE) {
+				Matrix3 addTM; // purely additive matrix
+				addTM.SetRotate(cRotation);
+				addTM.SetTrans(cTrans);
+				addTM.Scale(cScale);
+				addTM = corMat * addTM * corMat;
+
+				Matrix3 relativeTM;
+				Quat resultRot;
+				Point3 resultTrans;
+				if (blendType == BlendHint::ADDITIVE_DEPRECATED) {
+					resultRot = Quat(addTMs[curBone]) * Quat(addTM);
+					relativeTM = addTMs[curBone] * addTM;
+					resultTrans = relativeTM.GetTrans();
+				}
+				else {
+					resultRot = Quat(addTM) * Quat(addTMs[curBone]);
+					relativeTM = addTM * addTMs[curBone];
+					resultTrans = relativeTM.GetTrans();
+				}
+
+				cMat.SetRotate(resultRot);
+				cMat.SetTrans(resultTrans);
+				if (!checked[Checked::CH_DISABLE_SCALE]) {
+					Point3 scaleTM(
+						Length(addTMs[curBone].GetRow(0)) * Length(addTM.GetRow(0)),
+						Length(addTMs[curBone].GetRow(1)) * Length(addTM.GetRow(1)),
+						Length(addTMs[curBone].GetRow(2)) * Length(addTM.GetRow(2))
+					);
+					cMat.Scale(scaleTM);
+				}
 			}
 			else {
 				cMat.SetRotate(cRotation);
 				cMat.SetTrans(cTrans);
-			}
-
-			if (!checked[Checked::CH_DISABLE_SCALE]) {
-				cMat.Scale(reinterpret_cast<Point3 &>(trans.scale));
-			}
-
-			if (node->GetParentNode()->IsRootNode()) {
-				if (!checked[Checked::CH_FROMSOFT]) {
-					cMat *= corMat;
+				if (!checked[Checked::CH_DISABLE_SCALE]) {
+					cMat.Scale(cScale);
 				}
-			}
-			else if (!checked[Checked::CH_DISABLE_SCALE]) {
-				Matrix3 pAbsMat = node->GetParentTM(SecToTicks(t));
-				Point3 nScale = { pAbsMat.GetRow(0).Length(), pAbsMat.GetRow(1).Length(),
-								 pAbsMat.GetRow(2).Length() };
-
-				for (int s = 0; s < 3; s++) {
-					if (!nScale[s]) {
-						nScale[s] = FLT_EPSILON;
-					}
-				}
-				Point3 fracPos = cMat.GetTrans() / nScale;
-				nScale = 1.f - nScale;
-				cMat.Translate(fracPos * nScale);
+				cMat = corMat * cMat * corMat;
 			}
 
-			// Cache transformed matrices for FromSoft mode instead of applying directly
-			if (checked[Checked::CH_FROMSOFT]) {
-				aniTMats[curBone].TransformData(cMat);
-			}
-			else {
-				SetXFormPacket packet(cMat);
-				cnt->SetValue(SecToTicks(t), &packet);
-			}
+			SetXFormPacket packet(cMat);
+			cnt->SetValue(SecToTicks(t), &packet);
 		}
 
 		AnimateOff();
@@ -615,26 +579,6 @@ void HavokImport::LoadAnimation(const hkaAnimation *ani,
 			CTRL_ROTATION_CLASS_ID, Class_ID(TCBINTERP_ROTATION_CLASS_ID, 0));
 		rotControl->Copy(cnt->GetRotationController());
 		cnt->GetRotationController()->Copy(rotControl);
-	}
-
-	// Apply all cached transformations for FromSoft mode
-	if (checked[Checked::CH_FROMSOFT]) {
-		for (int i = 0; i < aniTMats.size(); i++) {
-			if (!aniTMats[i].hkBone) {
-				continue; // Skip bones that weren't found
-			}
-
-			Control *cnt = aniTMats[i].hkBone->GetTMController();
-			SuspendAnimate();
-			AnimateOn();
-
-			for (size_t frameIdx = 0; frameIdx < frameTimes.size(); frameIdx++) {
-				SetXFormPacket packet(aniTMats[i].TMat[frameIdx]);
-				cnt->SetValue(SecToTicks(frameTimes[frameIdx]), &packet);
-			}
-
-			AnimateOff();
-		}
 	}
 
 	LoadRootMotion(ani->GetExtractedMotion(), frameTimes);
