@@ -47,7 +47,11 @@ public:
 
 	int NumSubs() override;
 	Animatable* SubAnim(int i) override;
+# if VERSION_3DSMAX_B >= VERSION_3DSMAX_E(2022)
+	TSTR SubAnimName(int i, bool localized) override;
+#else
 	TSTR SubAnimName(int i) override;
+#endif
 	int SubNumToRefNum(int subNum) override;
 
 	int NumParamBlocks() override;
@@ -63,7 +67,11 @@ public:
 
 	Class_ID ClassID() override;
 	SClass_ID SuperClassID() override;
+# if VERSION_3DSMAX_B >= VERSION_3DSMAX_E(2022)
+	void GetClassName(MSTR& s, bool localized);
+#else
 	void GetClassName(TSTR& s) override;
+#endif
 	void DeleteThis() override;
 	RefTargetHandle Clone(RemapDir& remap) override;
 };
@@ -86,8 +94,11 @@ ClassDesc2 *GetQsControllerDesc() { return &QsControllerDesc; }
 Class_ID  QsController::ClassID() { return QsController_CLASS_ID; }
 
 SClass_ID QsController::SuperClassID() { return CTRL_MATRIX3_CLASS_ID; }
-
+# if VERSION_3DSMAX_B >= VERSION_3DSMAX_E(2022)
+void      QsController::GetClassName(TSTR& s, bool localized) { s = _className; }
+#else
 void      QsController::GetClassName(TSTR& s) { s = _className; }
+#endif
 
 void      QsController::DeleteThis() { delete this; }
 
@@ -328,6 +339,16 @@ Animatable* QsController::SubAnim(int i) {
 	}
 }
 
+#if VERSION_3DSMAX_B >= VERSION_3DSMAX_E(2022)
+TSTR QsController::SubAnimName(int i, bool localized) {
+	switch (i) {
+	case REF_POS: return _T("Position");
+	case REF_ROT: return _T("Rotation");
+	case REF_SCL: return _T("Scale");
+	default:      return _T("");
+	}
+}
+#else
 TSTR QsController::SubAnimName(int i) {
 	switch (i) {
 	case REF_POS: return _T("Position");
@@ -336,6 +357,7 @@ TSTR QsController::SubAnimName(int i) {
 	default:      return _T("");
 	}
 }
+#endif
 
 int QsController::SubNumToRefNum(int subNum) { return subNum; }
 
