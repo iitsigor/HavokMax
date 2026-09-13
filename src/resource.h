@@ -58,7 +58,6 @@
 #define IDC_CH_DISABLE_SCALE            1041
 #define IDC_CHECK2                      1042
 #define IDC_CB_ADDITIVE_OVERRIDE        1043
-#define IDC_CH_FROMSOFT		            1044
 #define IDC_CH_ADD_ROOTMOTION			1045
 #define IDC_CH_IMPORT_ALL_MOTION	    1046
 #define IDC_COLOR                       1456

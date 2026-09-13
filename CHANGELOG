@@ -3,7 +3,7 @@ v1.17 (Unofficial)
 - Imported skeletons now have scale present (Disable Scale omits this).
 - Added a new controller - QsController. This controller changes how scale is inherited.
 - Changed coordinate override functionality. The new method behaves more similarly to the official toolset.
-- Removed "Fromsoft Import" (Back:Top Right:Right now serves the equivalent role).
+- Removed "Fromsoft Import" (Back:Top Right:Right now serves the equivalent role). You might get some reflector errors on the first import.
 - Changes to the additive animation importing algorithm.
 - Fixed additive animation importing on rigs with coordinate override.
 v1.16 (Unofficial)

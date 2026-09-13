@@ -47,11 +47,6 @@ public:
 
 	int NumSubs() override;
 	Animatable* SubAnim(int i) override;
-# if VERSION_3DSMAX_B >= VERSION_3DSMAX_E(2022)
-	TSTR SubAnimName(int i, bool localized) override;
-#else
-	TSTR SubAnimName(int i) override;
-#endif
 	int SubNumToRefNum(int subNum) override;
 
 	int NumParamBlocks() override;
@@ -67,11 +62,15 @@ public:
 
 	Class_ID ClassID() override;
 	SClass_ID SuperClassID() override;
+
 # if VERSION_3DSMAX_B >= VERSION_3DSMAX_E(2022)
 	void GetClassName(MSTR& s, bool localized);
+	TSTR SubAnimName(int i, bool localized) override;
 #else
 	void GetClassName(TSTR& s) override;
+	TSTR SubAnimName(int i) override;
 #endif
+
 	void DeleteThis() override;
 	RefTargetHandle Clone(RemapDir& remap) override;
 };
@@ -245,14 +244,19 @@ void QsController::SetValue(TimeValue t, void* val, int commit, GetSetMethod met
 	SetXFormPacket* pkt = (SetXFormPacket*)val;
 
 	switch (pkt->command) {
-	case XFORM_MOVE:
-		posControl->SetValue(t, &pkt->p, commit, CTRL_RELATIVE);
-		break;
+	case XFORM_MOVE: {
+		Point3 localP = VectorTransform(pkt->tmAxis * Inverse(pkt->tmParent), pkt->p);
+		posControl->SetValue(t, &localP, commit, CTRL_RELATIVE);
+	}
+	break;
 
-	case XFORM_ROTATE:
+	case XFORM_ROTATE: {
 		// AngAxis (aa) can represent revolution unlike q
-		rotControl->SetValue(t, &pkt->aa, commit, CTRL_RELATIVE);
-		break;
+		Point3 localAxis = Normalize(VectorTransform(pkt->tmAxis * Inverse(pkt->tmParent), pkt->aa.axis));
+		AngAxis localAA(localAxis, pkt->aa.angle);
+		rotControl->SetValue(t, &localAA, commit, CTRL_RELATIVE);
+	}
+	break;
 
 	case XFORM_SCALE: {
 		ScaleValue sv(pkt->p);

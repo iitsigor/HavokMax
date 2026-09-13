@@ -381,7 +381,6 @@ void HavokMax::LoadCFG() {
   CheckDlgButton(hWnd, IDC_CH_ANISKELETON, checked[Checked::CH_ANISKELETON]);
   CheckDlgButton(hWnd, IDC_CH_DISABLE_SCALE, checked[Checked::CH_DISABLE_SCALE]);
   CheckDlgButton(hWnd, IDC_CH_IMPORT_ALL_MOTION, checked[Checked::CH_IMPORT_ALL_MOTION]);
-  CheckDlgButton(hWnd, IDC_CH_FROMSOFT, checked[Checked::CH_FROMSOFT]);
   CheckDlgButton(hWnd, IDC_CH_ADD_ROOTMOTION, checked[Checked::CH_ADD_ROOTMOTION]);
   EnableWindow(GetDlgItem(hWnd, IDC_CH_ANIOPTIMIZE), visible[Visible::CH_ANIOPTIMIZE]);
   EnableWindow(GetDlgItem(hWnd, IDC_CH_ANISKELETON), visible[Visible::CH_ANISKELETON]);
@@ -660,11 +659,6 @@ INT_PTR CALLBACK DialogCallbacksMain(HWND hWnd, UINT message, WPARAM wParam,
       imp->checked.Set(Checked::CH_DISABLE_SCALE,
                        IsDlgButtonChecked(hWnd, IDC_CH_DISABLE_SCALE) != 0);
       break;
-
-	case IDC_CH_FROMSOFT:
-		imp->checked.Set(Checked::CH_FROMSOFT,
-			IsDlgButtonChecked(hWnd, IDC_CH_FROMSOFT) != 0);
-		break;
 
 	case IDC_CH_ADD_ROOTMOTION:
 		imp->checked.Set(Checked::CH_ADD_ROOTMOTION,
