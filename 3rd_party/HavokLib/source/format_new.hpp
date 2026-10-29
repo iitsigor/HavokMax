@@ -37,7 +37,9 @@ struct ClassName;
 
 struct ClassTemplateArgument {
   es::string_view argName;
-  ClassName *argType;
+  ClassName *argType = nullptr; // type arguments only
+  bool isValue = false;
+  int64 argValue = 0;
 };
 
 struct ClassName {
@@ -47,6 +49,32 @@ struct ClassName {
 
 struct classEntryFixup : hkChunk {
   uint32 count;
+};
+
+struct TypeField {
+	es::string_view name;
+	uint16 flags;
+	uint16 offset; // absolute offset inside the object, not relative to parent
+	uint32 typeId;
+};
+
+
+// Body of a type
+struct TypeBody {
+	enum : uint32 { KIND_MASK = 0xF, KIND_POINTER = 6, KIND_RECORD = 7 };
+	enum : uint32 { FLAG_VTABLE = 0x80 };
+
+	bool present = false;
+	uint32 parent = 0;
+	uint32 format = 0;
+	uint32 subtype = 0;
+	uint32 version = 0;
+	uint32 size = 0;
+	uint32 align = 0;
+	uint32 flags = 0;
+	std::vector<TypeField> fields; // data members only
+
+	uint32 GetKind() const { return format & KIND_MASK; }
 };
 
 struct hkxNewHeader : IhkPackFile, hkChunk {
@@ -64,8 +92,16 @@ struct hkxNewHeader : IhkPackFile, hkChunk {
   std::vector<classEntryFixup> classEntries;
   VirtualClasses virtualClasses;
 
+  std::vector<TypeBody> typeBodies;
+  uint32 typeBodyOffset = 0;
+  bool layoutDetected = false;
+  bool reusePadding = false;
+  uint8 pointerSize = 8;
+
   VirtualClasses &GetAllClasses() override { return virtualClasses; }
   hkToolset GetToolset() const override { return toolset; }
   void Load(BinReaderRef rd);
   void DumpClassNames(std::ostream &str);
+  void DumpTypeBodies(std::ostream &str);
+  void DetectLayout();
 };

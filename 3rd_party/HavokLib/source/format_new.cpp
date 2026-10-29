@@ -21,7 +21,10 @@
 #include "datas/except.hpp"
 #include "datas/master_printer.hpp"
 #include "internal/hk_internal_api.hpp"
+#include <algorithm>
+#include <limits>
 #include <map>
+#define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
 
@@ -258,29 +261,163 @@ template <> struct Read<CompileFourCC("FSTR")> {
 
 template <> struct Read<CompileFourCC("FST1")> : Read<CompileFourCC("FSTR")> {};
 
-int32 ReadCompressedInt(BinReaderRef rd) {
-  uint8 firstInt;
-  int32 resultInt = 0;
+namespace {
+// Variable Length Encoding used by the type sections (TNAM/TNA1, TBDY/TBOD).
+// Big endian, no bias, the first byte tells the length:
+//   0xxxxxxx          1 byte,   7 bit value
+//   10xxxxxx +1       2 bytes, 14 bit value
+//   110xxxxx +2       3 bytes, 21 bit value
+//   1110xxxx +4       5 bytes, 32 bit value, low 3 bits of the first byte
+//                     are bits 32-34
+struct VLEReader {
+  const uint8 *cur;
+  const uint8 *end;
+  bool ok = true;
 
-  rd.Read(firstInt);
+  VLEReader(const uint8 *begin, const uint8 *end_) : cur(begin), end(end_) {}
 
-  const bool flag1 = (firstInt & 0x80) == 0x80;
-  const bool flag2 = (firstInt & 0xC0) == 0xC0;
-  const bool flag3 = (firstInt & 0xE0) == 0xE0;
+  size_t Remaining() const { return static_cast<size_t>(end - cur); }
 
-  if (flag3) {
-    rd.Read(resultInt);
-    resultInt |= (firstInt & 0xf) << 4;
-  } else if (flag2) {
-    throw std::logic_error("Unhandled int compression : 0xC0!");
-  } else if (flag1) {
-    uint8 secondInt;
-    rd.Read(secondInt);
-    resultInt = secondInt | ((static_cast<int32>(firstInt) & 0xf) << 8);
-  } else
-    resultInt = firstInt;
+  uint64 Read() {
+    if (cur >= end) {
+      ok = false;
+      return 0;
+    }
 
-  return resultInt;
+    const uint8 first = *cur;
+    size_t extra;
+    uint8 mask;
+
+    if (first < 0x80) {
+      extra = 0;
+      mask = 0x7F;
+    } else if (first < 0xC0) {
+      extra = 1;
+      mask = 0x3F;
+    } else if (first < 0xE0) {
+      extra = 2;
+      mask = 0x1F;
+    } else if (first < 0xF0) {
+      extra = 4;
+      mask = 0x07;
+    } else {
+      ok = false;
+      return 0;
+    }
+
+    if (Remaining() < extra + 1) {
+      ok = false;
+      return 0;
+    }
+
+    uint64 value = first & mask;
+
+    for (size_t i = 1; i <= extra; i++) {
+      value = (value << 8) | cur[i];
+    }
+
+    cur += extra + 1;
+    return value;
+  }
+
+  template <class T> T ReadAs() {
+    const uint64 value = Read();
+
+    if (value > static_cast<uint64>(std::numeric_limits<T>::max())) {
+      ok = false;
+    }
+
+    return static_cast<T>(value);
+  }
+};
+} // namespace
+
+// TNAM/TNA1: one entry per type, in type id order (id 1 is the first entry):
+//   class name id, template argument count,
+//   then per argument: argument name id, value
+static void ParseTypeNames(const uint8 *data, size_t size,
+                           hkxNewHeader *root) {
+  VLEReader vr(data, data + size);
+  const uint64 numTypes = vr.Read(); // counts the null type
+
+  if (!vr.ok || !numTypes) {
+    throw std::runtime_error("Invalid type count in type name table.");
+  }
+
+  const uint64 numClasses = numTypes - 1;
+
+  // every class takes at least 2 bytes
+  if (numClasses > vr.Remaining() / 2) {
+    throw std::runtime_error("Type count exceeds type name table size.");
+  }
+
+  // Template arguments point into this array, so it must not grow afterwards.
+  root->weldedClassNames.assign(static_cast<size_t>(numClasses), ClassName());
+  const size_t numNames = root->classNames.size();
+
+  for (size_t i = 0; i < numClasses; i++) {
+    const std::string classId = "Type #" + std::to_string(i + 1);
+    ClassName &cls = root->weldedClassNames[i];
+    const uint64 nameId = vr.Read();
+    const uint64 numArgs = vr.Read();
+
+    if (!vr.ok) {
+      throw std::runtime_error(classId + ": truncated type name table.");
+    }
+
+    if (nameId >= numNames) {
+      throw std::runtime_error(classId + ": invalid class name id " +
+                               std::to_string(nameId));
+    }
+
+    // every argument takes at least 2 bytes
+    if (numArgs > vr.Remaining() / 2) {
+      throw std::runtime_error(classId + ": too many template arguments.");
+    }
+
+    cls.className = root->classNames[static_cast<size_t>(nameId)];
+    cls.templateArguments.resize(static_cast<size_t>(numArgs));
+
+    for (auto &arg : cls.templateArguments) {
+      const uint64 argNameId = vr.Read();
+      const uint64 argValue = vr.Read();
+
+      if (!vr.ok) {
+        throw std::runtime_error(classId + ": truncated template argument.");
+      }
+
+      if (argNameId >= numNames) {
+        throw std::runtime_error(classId + ": invalid argument name id " +
+                                 std::to_string(argNameId));
+      }
+
+      arg.argName = root->classNames[static_cast<size_t>(argNameId)];
+      const char kind = arg.argName.size() ? arg.argName.data()[0] : 0;
+
+      if (kind == 't') {
+        if (!argValue || argValue > numClasses) {
+          throw std::runtime_error(classId + ": invalid argument type id " +
+                                   std::to_string(argValue));
+        }
+
+        arg.argType = &root->weldedClassNames[static_cast<size_t>(argValue - 1)];
+      } else if (kind == 'v') {
+        arg.isValue = true;
+        arg.argValue = static_cast<int64>(argValue);
+      } else {
+        throw std::runtime_error(classId +
+                                 ": template argument name is neither a type "
+                                 "('t') nor a value ('v').");
+      }
+    }
+  }
+
+  for (; vr.cur < vr.end; vr.cur++) {
+    if (*vr.cur) {
+      printwarning("[Havok] Non-zero byte in type name table padding.");
+      break;
+    }
+  }
 }
 
 template <> struct Read<CompileFourCC("TNAM")> {
@@ -288,41 +425,190 @@ template <> struct Read<CompileFourCC("TNAM")> {
     PtrGuard(holder);
     PtrGuard(root);
 
-    const size_t savepos = rd.Tell();
-    const uint32 numClasses = ReadCompressedInt(rd) - 1;
-
-    root->weldedClassNames.resize(numClasses);
-
-    for (auto &c : root->weldedClassNames) {
-      const uint32 classNameIndex = ReadCompressedInt(rd);
-      c.className = root->classNames[classNameIndex];
-
-      uint8 numTemplateArgs;
-      rd.Read(numTemplateArgs);
-      c.templateArguments.resize(numTemplateArgs);
-
-      for (auto &t : c.templateArguments) {
-        uint32 argNameIndex = ReadCompressedInt(rd);
-        t.argName = root->classNames[argNameIndex];
-
-        argNameIndex = ReadCompressedInt(rd);
-        t.argType = &root->weldedClassNames[argNameIndex - 1];
-      }
-    }
-
-    const int32 diff = static_cast<int32>(holder->Size()) -
-                       static_cast<int32>(rd.Tell() - savepos);
-
-    if (diff < 0) {
-      printwarning("[Havok] TNAM chunk read too much data, possible incorrect "
-                   "class map, proceeding to next chunk.");
-    }
-
-    rd.Skip(diff);
+    std::string buffer;
+    rd.ReadContainer(buffer, holder->Size());
+    ParseTypeNames(reinterpret_cast<const uint8 *>(buffer.data()),
+                   buffer.size(), root);
   };
 };
 
-template <> struct Read<CompileFourCC("TNA1")> : Read<CompileFourCC("TNAM")> {};
+template <> struct Read<CompileFourCC("TNA1")> : Read<CompileFourCC("TNAM")> {}; 
+
+// Type bodies read as: typeId, parentTypeId, opt
+static void ReadTypeBody(VLEReader &vr, hkxNewHeader *root) {
+  const uint32 typeId = vr.ReadAs<uint32>();
+  const uint32 parentId = vr.ReadAs<uint32>();
+  const uint32 opt = vr.ReadAs<uint32>();
+
+  if (!vr.ok) {
+    throw std::runtime_error("Truncated type body header.");
+  }
+
+  const size_t numTypes = root->typeBodies.size();
+
+  if (!typeId || typeId >= numTypes) {
+    throw std::runtime_error("Type body has invalid type id " +
+                             std::to_string(typeId));
+  }
+
+  if (parentId >= numTypes) {
+    throw std::runtime_error("Type " + std::to_string(typeId) +
+                             " has invalid parent id " +
+                             std::to_string(parentId));
+  }
+
+  if (opt & ~0xFFu) {
+    throw std::runtime_error("Type " + std::to_string(typeId) +
+                             " has unknown optional bits.");
+  }
+
+  TypeBody &body = root->typeBodies[typeId];
+
+  if (body.present) {
+    throw std::runtime_error("Type " + std::to_string(typeId) +
+                             " read twice.");
+  }
+
+  body.parent = parentId;
+
+  if (opt & 0x01) {
+    body.format = vr.ReadAs<uint32>();
+  }
+
+  if (opt & 0x02) {
+    // Can point past the type count (types without identity), so unchecked.
+    body.subtype = vr.ReadAs<uint32>();
+  }
+
+  if (opt & 0x04) {
+    body.version = static_cast<uint32>(vr.Read());
+  }
+
+  if (opt & 0x08) {
+    body.size = vr.ReadAs<uint32>();
+    body.align = vr.ReadAs<uint32>() & 0xfff; // upper bits: required align
+  }
+
+  if (opt & 0x10) {
+    body.flags = vr.ReadAs<uint16>();
+  }
+
+  if (opt & 0x20) {
+    // low 16 bits: data members, high 16 bits: property placeholders
+    const uint32 encoded = vr.ReadAs<uint32>();
+    const uint32 numFields = encoded & 0xffff;
+
+    // every member takes at least 4 bytes
+    if (!vr.ok || numFields > vr.Remaining() / 4) {
+      throw std::runtime_error("Type " + std::to_string(typeId) +
+                               " has too many members.");
+    }
+
+    body.fields.reserve(numFields);
+
+    for (uint32 i = 0; i < numFields; i++) {
+      TypeField field;
+      const uint16 nameId = vr.ReadAs<uint16>();
+      field.flags = vr.ReadAs<uint16>();
+      field.offset = vr.ReadAs<uint16>();
+      field.typeId = vr.ReadAs<uint32>();
+
+      if (!vr.ok) {
+        throw std::runtime_error("Truncated member in type " +
+                                 std::to_string(typeId));
+      }
+
+      if (nameId >= root->memberNames.size()) {
+        throw std::runtime_error("Invalid member name id in type " +
+                                 std::to_string(typeId));
+      }
+
+      if (!field.typeId || field.typeId >= numTypes) {
+        throw std::runtime_error("Invalid member type id in type " +
+                                 std::to_string(typeId));
+      }
+
+      field.name = root->memberNames[nameId];
+      body.fields.push_back(field);
+    }
+  }
+
+  if (opt & 0x40) {
+    const uint32 numInterfaces = vr.ReadAs<uint32>();
+
+    if (!vr.ok || numInterfaces > vr.Remaining() / 2) {
+      throw std::runtime_error("Type " + std::to_string(typeId) +
+                               " has too many interfaces.");
+    }
+
+    for (uint32 i = 0; i < numInterfaces; i++) {
+      vr.Read(); // interface type id
+      vr.Read(); // offset
+    }
+  }
+
+  if (opt & 0x80) {
+    vr.Read(); // attribute string id, not used
+  }
+
+  if (!vr.ok) {
+    throw std::runtime_error("Truncated type body " + std::to_string(typeId));
+  }
+
+  body.present = true;
+}
+
+static void ParseTypeBodies(const uint8 *data, size_t size,
+	hkxNewHeader *root) {
+	if (root->weldedClassNames.empty()) {
+		throw std::runtime_error("Type bodies found before type names.");
+	}
+
+	const size_t numTypes = root->weldedClassNames.size() + 1; // + null type
+
+	if (root->typeBodies.size() < numTypes) {
+		root->typeBodies.resize(numTypes);
+	}
+
+	VLEReader vr(data, data + size);
+
+	while (vr.Remaining() && *vr.cur) {
+		ReadTypeBody(vr, root);
+	}
+
+	if (vr.Remaining() >= 4) {
+		throw std::runtime_error("Type body section has oversized padding.");
+	}
+
+	for (; vr.cur < vr.end; vr.cur++) {
+		if (*vr.cur) {
+			throw std::runtime_error("Non-zero byte in type body padding.");
+		}
+	}
+
+	root->DetectLayout();
+}
+
+template <> struct Read<CompileFourCC("TBOD")> {
+	static auto e(BinReaderRef rd, hkChunk *holder, hkxNewHeader *root) {
+		PtrGuard(holder);
+		PtrGuard(root);
+
+		std::string buffer;
+		rd.ReadContainer(buffer, holder->Size());
+
+		try {
+			ParseTypeBodies(reinterpret_cast<const uint8 *>(buffer.data()),
+				buffer.size(), root);
+		}
+		catch (const std::exception &e) {
+			printwarning("[Havok] Failed to read type bodies: " << e.what());
+		}
+	};
+};
+
+template <> struct Read<CompileFourCC("TBDY")> : Read<CompileFourCC("TBOD")> {};
+
 
 template <> struct Read<CompileFourCC("ITEM")> {
   static auto e(BinReaderRef rd, hkChunk *holder, hkxNewHeader *root) {
@@ -342,6 +628,17 @@ template <> struct Read<CompileFourCC("PTCH")> {
 
     if (!root->weldedClassNames.size()) {
       throw std::runtime_error("File is missing type infos.");
+    }
+
+    if (!root->layoutDetected) {
+      printwarning("[Havok] Could not detect type layout from type bodies "
+                   "(TBDY/TBOD), assuming no tail padding reuse.");
+    }
+
+    if (root->pointerSize != 8) {
+      printwarning("[Havok] Tagfile uses "
+                   << int(root->pointerSize)
+                   << " byte pointers, pointer patching assumes 8.");
     }
 
     const size_t endPos = rd.Tell() + holder->Size();
@@ -395,7 +692,7 @@ template <> struct Read<CompileFourCC("PTCH")> {
 
       es::string_view clName = root->weldedClassNames[clsID].className;
       const JenHash chash(clName);
-      CRule rule(root->toolset, false, 8); // No way to detect so far
+      CRule rule(root->toolset, root->reusePadding, root->pointerSize);
       hkVirtualClass *cls = hkVirtualClass::Create(chash, rule);
 
       if (cls) {
@@ -421,22 +718,22 @@ template <uint32 fourcc> constexpr auto makeSkip() {
 }
 
 static const std::map<uint32, decltype(&Read<0>::e)> hkChunkRegistry = {
-    makeSkip<CompileFourCC("TAG0")>(), //
-    makeSkip<CompileFourCC("TPTR")>(), //
-    makeSkip<CompileFourCC("TPAD")>(), //
-    makeSkip<CompileFourCC("THSH")>(), //
-    makeSkip<CompileFourCC("TBOD")>(), // TODO
-	makeSkip<CompileFourCC("TBDY")>(), // TODO
-    make<CompileFourCC("TYPE")>(),     //
-    make<CompileFourCC("INDX")>(),     //
-    make<CompileFourCC("SDKV")>(),     //
-    make<CompileFourCC("DATA")>(),     //
-    make<CompileFourCC("TSTR")>(),     //
-    make<CompileFourCC("FSTR")>(),     //
-    make<CompileFourCC("TNAM")>(),     //
-    make<CompileFourCC("ITEM")>(),     //
-    make<CompileFourCC("PTCH")>(),     //
-    make<CompileFourCC("TNA1")>(),     //    
+  makeSkip<CompileFourCC("TAG0")>(), //
+  makeSkip<CompileFourCC("TPTR")>(), //
+  makeSkip<CompileFourCC("TPAD")>(), //
+  makeSkip<CompileFourCC("THSH")>(), //
+  make<CompileFourCC("TBOD")>(),     //
+  make<CompileFourCC("TBDY")>(),     //
+  make<CompileFourCC("TYPE")>(),     //
+  make<CompileFourCC("INDX")>(),     //
+  make<CompileFourCC("SDKV")>(),     //
+  make<CompileFourCC("DATA")>(),     //
+  make<CompileFourCC("TSTR")>(),     //
+  make<CompileFourCC("FSTR")>(),     //
+  make<CompileFourCC("TNAM")>(),     //
+  make<CompileFourCC("ITEM")>(),     //
+  make<CompileFourCC("PTCH")>(),     //
+  make<CompileFourCC("TNA1")>(),     //    
 	make<CompileFourCC("TST1")>(),     //    
 	make<CompileFourCC("FST1")>(),     //    
 	make<CompileFourCC("TCRF")>(),     //  *.hkx Type compendium hash
@@ -486,8 +783,12 @@ void hkxNewHeader::DumpClassNames(std::ostream &str) {
       str << '<';
 
       for (auto &t : cl.templateArguments) {
-        str << "typename " << t.argName << " = " << t.argType->className
-            << ", ";
+        if (t.isValue) {
+          str << t.argName << " = " << t.argValue << ", ";
+        } else {
+          str << "typename " << t.argName << " = " << t.argType->className
+              << ", ";
+        }
       }
 
       str.seekp(-2, std::ios_base::cur);
@@ -495,5 +796,160 @@ void hkxNewHeader::DumpClassNames(std::ostream &str) {
     }
 
     str << '\n';
+  }
+}
+
+// Works out how the file lays out classes.
+// Class tail padding can vary between Itanium ABI or MSVC style.
+void hkxNewHeader::DetectLayout() {
+  const size_t numTypes = typeBodies.size();
+  uint32 votesReuse = 0;
+  uint32 votesNoReuse = 0;
+  uint32 ptrSize = 0;
+
+  // A body can omit size/align and just name a parent (typedef-like types),
+  // so follow the parent chain until one is found.
+  auto resolve = [&](uint32 id, uint32 TypeBody::*member) -> uint32 {
+    for (int depth = 0; depth < 32 && id && id < numTypes; depth++) {
+      const TypeBody &type = typeBodies[id];
+
+      if (!type.present) {
+        break;
+      }
+
+      if (type.*member) {
+        return type.*member;
+      }
+
+      id = type.parent;
+    }
+
+    return 0;
+  };
+  auto hasVtable = [&](uint32 id) {
+    for (int depth = 0; depth < 32 && id && id < numTypes; depth++) {
+      if (typeBodies[id].present &&
+          (typeBodies[id].flags & TypeBody::FLAG_VTABLE)) {
+        return true;
+      }
+
+      id = typeBodies[id].parent;
+    }
+
+    return false;
+  };
+  auto sizeOf = [&](uint32 id) { return resolve(id, &TypeBody::size); };
+  auto alignOf = [&](uint32 id) { return resolve(id, &TypeBody::align); };
+
+  for (size_t id = 1; id < numTypes; id++) {
+    const TypeBody &type = typeBodies[id];
+
+    if (!type.present) {
+      continue;
+    }
+
+    if (!ptrSize && type.GetKind() == TypeBody::KIND_POINTER && type.size) {
+      ptrSize = type.size;
+    }
+
+    if (type.GetKind() != TypeBody::KIND_RECORD || type.fields.empty() ||
+        !type.parent) {
+      continue;
+    }
+
+    const TypeBody &base = typeBodies[type.parent];
+
+    if (!hasVtable(type.parent)) {
+      continue;
+    }
+
+    // Needs a base with members of its own, so that the end of its data is
+    // known. A bare vptr base gives no information.
+    if (!base.present || base.GetKind() != TypeBody::KIND_RECORD ||
+        base.fields.empty()) {
+      continue;
+    }
+
+    uint32 baseDataEnd = 0;
+    bool known = true;
+
+    for (auto &f : base.fields) {
+      const uint32 fieldSize = sizeOf(f.typeId);
+
+      if (!fieldSize) {
+        known = false;
+        break;
+      }
+
+      baseDataEnd = std::max<uint32>(baseDataEnd, f.offset + fieldSize);
+    }
+
+    if (!known) {
+      continue;
+    }
+
+    const TypeField *first = &type.fields[0];
+
+    for (auto &f : type.fields) {
+      if (f.offset < first->offset) {
+        first = &f;
+      }
+    }
+
+    const uint32 align = alignOf(first->typeId);
+
+    if (!align) {
+      continue;
+    }
+
+    const uint32 paddedEnd = (baseDataEnd + align - 1) / align * align;
+
+    // No room left in the base for this member: no information.
+    if (paddedEnd >= base.size || first->offset < paddedEnd) {
+      continue;
+    }
+
+    if (first->offset < base.size) {
+      votesReuse++;
+    } else {
+      votesNoReuse++;
+    }
+  }
+
+  pointerSize = ptrSize ? static_cast<uint8>(ptrSize) : 8;
+
+  if (votesReuse || votesNoReuse) {
+    layoutDetected = true;
+    reusePadding = votesReuse > votesNoReuse;
+
+    if (votesReuse && votesNoReuse) {
+      printwarning("[Havok] Mixed layout evidence in type bodies ("
+                   << votesReuse << " vs " << votesNoReuse << ").");
+    }
+  }
+}
+
+void hkxNewHeader::DumpTypeBodies(std::ostream &str) {
+  for (size_t id = 1; id < typeBodies.size(); id++) {
+    const TypeBody &type = typeBodies[id];
+
+    str << '#' << id << ' ';
+
+    if (id - 1 < weldedClassNames.size()) {
+      str << weldedClassNames[id - 1].className;
+    }
+
+    if (!type.present) {
+      str << " (no body)\n";
+      continue;
+    }
+
+    str << " parent=" << type.parent << " kind=" << type.GetKind()
+        << " size=" << type.size << " align=" << type.align << '\n';
+
+    for (auto &f : type.fields) {
+      str << "    " << f.name << " @" << f.offset << " : #" << f.typeId
+          << '\n';
+    }
   }
 }
