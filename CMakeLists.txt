@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.5)
 
-project(HavokMax VERSION 1.16)
+project(HavokMax VERSION 1.17)
 
 set (HavokLibLibraryPath ../HavokLib)
 set(CMAKE_CXX_STANDARD 17)
